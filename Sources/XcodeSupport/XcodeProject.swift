@@ -11,7 +11,8 @@ public final class XcodeProject: XcodeProjectlike {
     public let name: String
     public private(set) var targets: Set<XcodeTarget> = []
 
-    let xcodeProject: XcodeProj
+    let xcodeProject: XcodeProj?
+    let xcprojDocument: XcprojDocument?
 
     private let xcodebuild: Xcodebuild
 
@@ -52,8 +53,16 @@ public final class XcodeProject: XcodeProjectlike {
         name = self.path.lastComponent?.stem ?? ""
         sourceRoot = self.path.removingLastComponent()
 
+        let normalizedPath = self.path.lexicallyNormalized()
+
         do {
-            xcodeProject = try XcodeProj(pathString: self.path.lexicallyNormalized().string)
+            if XcprojDocument.isXcproj(bundlePath: normalizedPath) {
+                xcprojDocument = try XcprojDocument(bundlePath: normalizedPath)
+                xcodeProject = nil
+            } else {
+                xcodeProject = try XcodeProj(pathString: normalizedPath.string)
+                xcprojDocument = nil
+            }
         } catch {
             throw PeripheryError.underlyingError(error)
         }
@@ -63,9 +72,19 @@ public final class XcodeProject: XcodeProjectlike {
 
         // Don't search for sub projects within CocoaPods.
         if !path.components.contains("Pods.xcodeproj") {
-            subProjects = try xcodeProject.pbxproj.fileReferences
-                .filter { $0.path?.hasSuffix(".xcodeproj") ?? false }
-                .compactMap { try $0.fullPath(sourceRoot: sourceRoot.string) }
+            let subProjectPaths: [String] = if let xcodeProject {
+                try xcodeProject.pbxproj.fileReferences
+                    .filter { $0.path?.hasSuffix(".xcodeproj") ?? false }
+                    .compactMap { try $0.fullPath(sourceRoot: sourceRoot.string) }
+            } else if let xcprojDocument {
+                xcprojDocument.fileReferences(sourceRoot: sourceRoot)
+                    .filter { $0.path.extension == "xcodeproj" }
+                    .map(\.path.string)
+            } else {
+                []
+            }
+
+            subProjects = try subProjectPaths
                 .compactMap {
                     let projectPath = FilePath($0)
 
@@ -82,8 +101,15 @@ public final class XcodeProject: XcodeProjectlike {
                 }
         }
 
-        targets = xcodeProject.pbxproj.nativeTargets
-            .mapSet { XcodeTarget(project: self, target: $0) }
+        let ownTargets: Set<XcodeTarget> = if let xcodeProject {
+            xcodeProject.pbxproj.nativeTargets.mapSet { XcodeTarget(project: self, target: $0) }
+        } else if let xcprojDocument {
+            xcprojDocument.targets.mapSet { XcodeTarget(project: self, xcprojTarget: $0) }
+        } else {
+            []
+        }
+
+        targets = ownTargets
             .union(subProjects.flatMapSet { $0.targets })
     }
 
